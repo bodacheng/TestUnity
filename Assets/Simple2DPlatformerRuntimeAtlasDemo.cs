@@ -8,24 +8,36 @@ using UnityEngine.UI;
 using UnityEngine.InputSystem;
 #endif
 
+// Simple 2D Platformer BE2 のデモシーン上で、
+// 必要になった時だけランタイム SpriteAtlas を生成し、元シーンとの違いを比較するデモ。
 public sealed class Simple2DPlatformerRuntimeAtlasDemo : MonoBehaviour
 {
+    // 現在どちらの描画セットを表示しているか。
     private enum ViewMode
     {
         OriginalScene,
         RuntimeSpriteAtlas,
     }
 
+    [Header("ランタイムアトラス生成")]
+    [Tooltip("ランタイムアトラス生成時に Texture2D.PackTextures へ渡す余白ピクセル数。")]
     [SerializeField] private int atlasPadding = 4;
+    [Tooltip("Texture2D.PackTextures に渡すアトラステクスチャの最大サイズ。")]
     [SerializeField] private int atlasMaxSize = 1024;
+    [Tooltip("SpriteAtlasManager に登録するランタイム SpriteAtlas 名のベース文字列。")]
     [SerializeField] private string atlasName = "Simple2DPlatformerRuntimeAtlas";
+    [Tooltip("アトラス生成結果の詳細を Console に出力するか。")]
     [SerializeField] private bool verboseLog = true;
 
+    // ランタイムで生成し、このコンポーネント側で破棄責任を持つオブジェクト群。
     private readonly List<Texture2D> ownedTextures = new List<Texture2D>();
     private readonly List<Sprite> ownedSprites = new List<Sprite>();
+
+    // 元シーンの renderer 群と、ランタイムアトラス描画用に複製した renderer 群。
     private readonly List<SpriteRenderer> originalRenderers = new List<SpriteRenderer>();
     private readonly List<SpriteRenderer> atlasRenderers = new List<SpriteRenderer>();
 
+    // UI とランタイムアトラスの状態管理。
     private GameObject atlasRoot;
     private Canvas demoCanvas;
     private Text headerText;
@@ -119,6 +131,7 @@ public sealed class Simple2DPlatformerRuntimeAtlasDemo : MonoBehaviour
 
     private bool CacheSceneRenderers()
     {
+        // 実際のシーン描画対象だけを集める。UI 配下とこのデモが生成したオブジェクトは除外する。
         var sceneRenderers = FindObjectsByType<SpriteRenderer>(FindObjectsInactive.Exclude);
         var seenSpriteIds = new HashSet<string>();
         var seenTextureIds = new HashSet<string>();
@@ -159,11 +172,14 @@ public sealed class Simple2DPlatformerRuntimeAtlasDemo : MonoBehaviour
 
     private bool BuildAtlasVisualization()
     {
+        // アトラス生成は遅延実行。生成済みなら作り直さず既存の結果を再利用する。
         if (atlasGenerated)
         {
             return true;
         }
 
+        // 元の sprite sheet 依存を避けるため、まず各 Sprite を独立 Texture / Sprite に切り出す。
+        // そのうえで各 Sprite をランタイムアトラスへ個別登録する。
         var uniqueOriginalSprites = new List<Sprite>();
         var spriteMap = new Dictionary<Sprite, Sprite>();
         var seenSpriteIds = new HashSet<string>();
@@ -224,6 +240,7 @@ public sealed class Simple2DPlatformerRuntimeAtlasDemo : MonoBehaviour
         atlasRoot = new GameObject("Runtime Atlas Clone Root");
         atlasRoot.transform.SetParent(transform, false);
 
+        // 元シーンを直接書き換えずに比較できるよう、見た目が重なる複製 renderer 群を別 root に生成する。
         for (var index = 0; index < originalRenderers.Count; index++)
         {
             var originalRenderer = originalRenderers[index];
@@ -334,6 +351,7 @@ public sealed class Simple2DPlatformerRuntimeAtlasDemo : MonoBehaviour
     private void HandleInput()
     {
 #if ENABLE_INPUT_SYSTEM
+        // Project Settings が新 Input System の場合はこちらを優先する。
         var keyboard = Keyboard.current;
         if (keyboard != null)
         {
@@ -402,6 +420,7 @@ public sealed class Simple2DPlatformerRuntimeAtlasDemo : MonoBehaviour
         currentMode = mode;
         var showOriginal = mode == ViewMode.OriginalScene;
 
+        // 両者は同じ位置に重なるよう複製しているため、表示切り替えは enable / active の切り替えだけでよい。
         for (var index = 0; index < originalRenderers.Count; index++)
         {
             var renderer = originalRenderers[index];
@@ -532,6 +551,7 @@ public sealed class Simple2DPlatformerRuntimeAtlasDemo : MonoBehaviour
 
     private static void CopyRendererSettings(SpriteRenderer source, SpriteRenderer destination, Sprite sprite)
     {
+        // 見た目に効く項目だけを引き継ぎ、複製側の描画結果を元と揃える。
         destination.sprite = sprite;
         destination.sharedMaterial = source.sharedMaterial;
         destination.color = source.color;
@@ -547,6 +567,8 @@ public sealed class Simple2DPlatformerRuntimeAtlasDemo : MonoBehaviour
 
     private void BuildPreviewPanel(Transform parent, Font font)
     {
+        // 実際の描画モードを切り替える前でも、生成されたアトラステクスチャ自体を確認できるように
+        // シーン表示とは別の preview パネルを用意する。
         var panel = new GameObject("AtlasPreviewPanel", typeof(RectTransform), typeof(Image));
         panel.transform.SetParent(parent, false);
 
@@ -621,6 +643,8 @@ public sealed class Simple2DPlatformerRuntimeAtlasDemo : MonoBehaviour
     {
         try
         {
+            // PackTextures で物理的な atlas texture を作り、
+            // SpriteAtlasManager へ「各 Sprite が atlas のどこを参照するか」を登録する。
             var atlasTexture = new Texture2D(2, 2, TextureFormat.RGBA32, false, false);
             atlasTexture.name = atlasTag;
             atlasTexture.filterMode = FilterMode.Point;
@@ -673,6 +697,7 @@ public sealed class Simple2DPlatformerRuntimeAtlasDemo : MonoBehaviour
 
     private static Texture2D CreateTextureFromSprite(Sprite sourceSprite)
     {
+        // sprite sheet 全体ではなく、対象 Sprite の矩形だけを抜き出して独立 Texture を作る。
         var width = Mathf.RoundToInt(sourceSprite.textureRect.width);
         var height = Mathf.RoundToInt(sourceSprite.textureRect.height);
         if (width <= 0 || height <= 0)
@@ -725,6 +750,7 @@ public sealed class Simple2DPlatformerRuntimeAtlasDemo : MonoBehaviour
 
     private static Sprite CreateStandaloneSprite(Texture2D texture, Sprite sourceSprite, string suffix)
     {
+        // pivot / pixelsPerUnit / border を引き継ぎ、元 Sprite と同じ見え方になるようにする。
         var pivot = new Vector2(
             sourceSprite.pivot.x / sourceSprite.rect.width,
             sourceSprite.pivot.y / sourceSprite.rect.height);
