@@ -22,8 +22,8 @@ public sealed class Simple2DPlatformerRuntimeAtlasDemo : MonoBehaviour
     [Header("ランタイムアトラス生成")]
     [Tooltip("ランタイムアトラス生成時に Texture2D.PackTextures へ渡す余白ピクセル数。")]
     [SerializeField] private int atlasPadding = 4;
-    [Tooltip("Texture2D.PackTextures に渡すアトラステクスチャの最大サイズ。")]
-    [SerializeField] private int atlasMaxSize = 1024;
+    [Tooltip("Texture2D.PackTextures に渡す初期アトラステクスチャの最大サイズ。必要なら自動で拡張する。")]
+    [SerializeField] private int atlasMaxSize = 2048;
     [Tooltip("SpriteAtlasManager に登録するランタイム SpriteAtlas 名のベース文字列。")]
     [SerializeField] private string atlasName = "Simple2DPlatformerRuntimeAtlas";
     [Tooltip("アトラス生成結果の詳細を Console に出力するか。")]
@@ -438,6 +438,8 @@ public sealed class Simple2DPlatformerRuntimeAtlasDemo : MonoBehaviour
 
     private void RefreshTexts()
     {
+        EnsureProfilers();
+
         headerText.text =
             "Simple 2D Platformer BE2 Runtime SpriteAtlas\n" +
             "1: original Demo scene  2: runtime SpriteAtlas clone  Tab/Space: toggle\n" +
@@ -492,9 +494,9 @@ public sealed class Simple2DPlatformerRuntimeAtlasDemo : MonoBehaviour
                 "Render path: SpriteRenderers sample imported sprite sheet textures directly\n" +
                 "Expected batching: split by texture sheet/material\n" +
                 $"Frame time (smoothed): {smoothedFrameMs:F2} ms\n" +
-                $"{FormatRecorder("Batches", batchesRecorder)}\n" +
-                $"{FormatRecorder("Draw Calls", drawCallsRecorder)}\n" +
-                $"{FormatRecorder("SetPass", setPassRecorder)}\n" +
+                $"{FormatRecorder("Batches", batchesRecorder, "batches")}\n" +
+                $"{FormatRecorder("Draw Calls", drawCallsRecorder, "drawCalls")}\n" +
+                $"{FormatRecorder("SetPass", setPassRecorder, "setPassCalls")}\n" +
                 $"Runtime atlas tag: {runtimeAtlasTag}";
             return;
         }
@@ -507,17 +509,33 @@ public sealed class Simple2DPlatformerRuntimeAtlasDemo : MonoBehaviour
             "Render path: cloned sprites stay separate objects, but draw-time sampling is remapped to one atlas page\n" +
             "Note: sprite.texture is not a reliable proof of runtime atlas usage in this mode\n" +
             $"Frame time (smoothed): {smoothedFrameMs:F2} ms\n" +
-            $"{FormatRecorder("Batches", batchesRecorder)}\n" +
-            $"{FormatRecorder("Draw Calls", drawCallsRecorder)}\n" +
-            $"{FormatRecorder("SetPass", setPassRecorder)}\n" +
+            $"{FormatRecorder("Batches", batchesRecorder, "batches")}\n" +
+            $"{FormatRecorder("Draw Calls", drawCallsRecorder, "drawCalls")}\n" +
+            $"{FormatRecorder("SetPass", setPassRecorder, "setPassCalls")}\n" +
             $"Runtime atlas tag: {runtimeAtlasTag}";
     }
 
     private void SetupProfilers()
     {
-        batchesRecorder = TryStartRecorder(ProfilerCategory.Render, "Batches Count", "Total Batches Count");
-        drawCallsRecorder = TryStartRecorder(ProfilerCategory.Render, "Draw Calls Count");
-        setPassRecorder = TryStartRecorder(ProfilerCategory.Render, "SetPass Calls Count");
+        EnsureProfilers();
+    }
+
+    private void EnsureProfilers()
+    {
+        if (!batchesRecorder.Valid)
+        {
+            batchesRecorder = TryStartRecorder(ProfilerCategory.Render, "Batches Count", "Total Batches Count", "Batches");
+        }
+
+        if (!drawCallsRecorder.Valid)
+        {
+            drawCallsRecorder = TryStartRecorder(ProfilerCategory.Render, "Draw Calls Count", "Draw Calls");
+        }
+
+        if (!setPassRecorder.Valid)
+        {
+            setPassRecorder = TryStartRecorder(ProfilerCategory.Render, "SetPass Calls Count", "SetPass Calls", "SetPass");
+        }
     }
 
     private static ProfilerRecorder TryStartRecorder(ProfilerCategory category, params string[] statNames)
@@ -544,10 +562,92 @@ public sealed class Simple2DPlatformerRuntimeAtlasDemo : MonoBehaviour
         }
     }
 
-    private static string FormatRecorder(string label, ProfilerRecorder recorder)
+    private static string FormatRecorder(string label, ProfilerRecorder recorder, string editorStatsMemberName)
     {
-        return recorder.Valid ? $"{label}: {recorder.LastValue}" : $"{label}: unavailable";
+        if (recorder.Valid)
+        {
+            return $"{label}: {recorder.LastValue}";
+        }
+
+#if UNITY_EDITOR
+        if (TryGetEditorStatsValue(editorStatsMemberName, out var editorValue))
+        {
+            return $"{label}: {editorValue}";
+        }
+#endif
+
+        return $"{label}: unavailable";
     }
+
+#if UNITY_EDITOR
+    private static Type editorUnityStatsType;
+    private static readonly Dictionary<string, System.Reflection.MemberInfo> editorStatsMembers =
+        new Dictionary<string, System.Reflection.MemberInfo>();
+
+    private static bool TryGetEditorStatsValue(string memberName, out long value)
+    {
+        value = 0;
+        if (string.IsNullOrEmpty(memberName))
+        {
+            return false;
+        }
+
+        if (editorUnityStatsType == null)
+        {
+            editorUnityStatsType = Type.GetType("UnityEditor.UnityStats,UnityEditor");
+        }
+
+        if (editorUnityStatsType == null)
+        {
+            return false;
+        }
+
+        if (!editorStatsMembers.TryGetValue(memberName, out var member))
+        {
+            const System.Reflection.BindingFlags flags =
+                System.Reflection.BindingFlags.Public |
+                System.Reflection.BindingFlags.NonPublic |
+                System.Reflection.BindingFlags.Static;
+
+            member = (System.Reflection.MemberInfo)editorUnityStatsType.GetProperty(memberName, flags) ??
+                     editorUnityStatsType.GetField(memberName, flags);
+            editorStatsMembers[memberName] = member;
+        }
+
+        if (member == null)
+        {
+            return false;
+        }
+
+        object rawValue = null;
+        if (member is System.Reflection.PropertyInfo property)
+        {
+            rawValue = property.GetValue(null, null);
+        }
+        else if (member is System.Reflection.FieldInfo field)
+        {
+            rawValue = field.GetValue(null);
+        }
+
+        switch (rawValue)
+        {
+            case int intValue:
+                value = intValue;
+                return true;
+            case uint uintValue:
+                value = uintValue;
+                return true;
+            case long longValue:
+                value = longValue;
+                return true;
+            case float floatValue:
+                value = Mathf.RoundToInt(floatValue);
+                return true;
+            default:
+                return false;
+        }
+    }
+#endif
 
     private static void CopyRendererSettings(SpriteRenderer source, SpriteRenderer destination, Sprite sprite)
     {
@@ -645,19 +745,22 @@ public sealed class Simple2DPlatformerRuntimeAtlasDemo : MonoBehaviour
         {
             // PackTextures で物理的な atlas texture を作り、
             // SpriteAtlasManager へ「各 Sprite が atlas のどこを参照するか」を登録する。
-            var atlasTexture = new Texture2D(2, 2, TextureFormat.RGBA32, false, false);
-            atlasTexture.name = atlasTag;
-            atlasTexture.filterMode = FilterMode.Point;
-            atlasTexture.wrapMode = TextureWrapMode.Clamp;
-
             var inputTextures = new Texture2D[sprites.Length];
             for (var index = 0; index < sprites.Length; index++)
             {
                 inputTextures[index] = sprites[index].texture;
             }
 
-            var packedRects = atlasTexture.PackTextures(inputTextures, atlasPadding, atlasMaxSize, false);
-            atlasTexture.Apply(false, false);
+            var atlasTexture = PackAtlasTextureWithoutScaling(atlasTag, inputTextures, out var packedRects);
+            if (atlasTexture == null)
+            {
+                if (string.IsNullOrEmpty(lastSetupError))
+                {
+                    lastSetupError = "Runtime SpriteAtlas packing failed.";
+                }
+
+                return null;
+            }
 
             var packedTextures = new TextureData[1];
             packedTextures[0].texture = atlasTexture.GetEntityId();
@@ -693,6 +796,105 @@ public sealed class Simple2DPlatformerRuntimeAtlasDemo : MonoBehaviour
             Debug.LogException(exception, this);
             return null;
         }
+    }
+
+    private Texture2D PackAtlasTextureWithoutScaling(string atlasTag, Texture2D[] inputTextures, out Rect[] packedRects)
+    {
+        packedRects = null;
+
+        var maxSupportedAtlasSize = Mathf.Max(32, SystemInfo.maxTextureSize);
+        var requestedAtlasSize = Mathf.Min(
+            maxSupportedAtlasSize,
+            Mathf.NextPowerOfTwo(Mathf.Max(32, atlasMaxSize)));
+
+        while (requestedAtlasSize <= maxSupportedAtlasSize)
+        {
+            var atlasTexture = new Texture2D(2, 2, TextureFormat.RGBA32, false, false);
+            atlasTexture.name = atlasTag;
+            atlasTexture.filterMode = FilterMode.Point;
+            atlasTexture.wrapMode = TextureWrapMode.Clamp;
+
+            packedRects = atlasTexture.PackTextures(inputTextures, atlasPadding, requestedAtlasSize, false);
+            atlasTexture.Apply(false, false);
+
+            var packedScale = CalculatePackedScale(inputTextures, packedRects, atlasTexture);
+            if (packedScale >= 0.999f)
+            {
+                if (verboseLog && atlasTexture.width > atlasMaxSize)
+                {
+                    Debug.Log(
+                        $"[Simple2DPlatformerRuntimeAtlasDemo] Atlas size auto-expanded from {atlasMaxSize} to {atlasTexture.width} to avoid sprite downscaling.",
+                        this);
+                }
+
+                return atlasTexture;
+            }
+
+            if (verboseLog)
+            {
+                Debug.LogWarning(
+                    $"[Simple2DPlatformerRuntimeAtlasDemo] Atlas size {atlasTexture.width} caused sprite downscaling ({packedScale:F3}). Retrying with a larger atlas.",
+                    this);
+            }
+
+            DestroyOwnedTexture(atlasTexture);
+
+            if (requestedAtlasSize == maxSupportedAtlasSize)
+            {
+                break;
+            }
+
+            requestedAtlasSize = Mathf.Min(maxSupportedAtlasSize, requestedAtlasSize * 2);
+        }
+
+        lastSetupError =
+            $"The runtime atlas still requires sprite downscaling even at {maxSupportedAtlasSize}px. " +
+            "Increase atlas size or reduce the number of unique sprites in view.";
+        return null;
+    }
+
+    private static float CalculatePackedScale(Texture2D[] inputTextures, Rect[] packedRects, Texture2D atlasTexture)
+    {
+        var minScale = 1f;
+
+        for (var index = 0; index < inputTextures.Length; index++)
+        {
+            var inputTexture = inputTextures[index];
+            if (inputTexture == null)
+            {
+                continue;
+            }
+
+            var packedRect = packedRects[index];
+            var packedWidth = packedRect.width * atlasTexture.width;
+            var packedHeight = packedRect.height * atlasTexture.height;
+            if (inputTexture.width <= 0 || inputTexture.height <= 0)
+            {
+                continue;
+            }
+
+            var widthScale = packedWidth / inputTexture.width;
+            var heightScale = packedHeight / inputTexture.height;
+            minScale = Mathf.Min(minScale, widthScale, heightScale);
+        }
+
+        return minScale;
+    }
+
+    private static void DestroyOwnedTexture(Texture2D texture)
+    {
+        if (texture == null)
+        {
+            return;
+        }
+
+        if (Application.isPlaying)
+        {
+            Destroy(texture);
+            return;
+        }
+
+        DestroyImmediate(texture);
     }
 
     private static Texture2D CreateTextureFromSprite(Sprite sourceSprite)
