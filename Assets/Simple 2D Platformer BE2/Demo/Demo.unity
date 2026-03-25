@@ -4518,7 +4518,10 @@ MonoBehaviour:
   atlasPadding: 4
   atlasMaxSize: 2048
   atlasName: Simple2DPlatformerRuntimeAtlas
+  preparedAtlasName: Simple2DPlatformerPreparedAtlas
   verboseLog: 1
+  preparedRendererNamePrefix: 'Showcase '
+  runtimeAppendRootName: Gem Showcase
 --- !u!1 &900100000000000011
 GameObject:
   m_ObjectHideFlags: 0

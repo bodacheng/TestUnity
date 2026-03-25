@@ -9,14 +9,15 @@ using UnityEngine.InputSystem;
 #endif
 
 // Simple 2D Platformer BE2 のデモシーン上で、
-// 必要になった時だけランタイム SpriteAtlas を生成し、元シーンとの違いを比較するデモ。
+// 「一部だけ既存Atlas化した状態」から、ランタイムで別の画像群を追加した新Atlasへ差し替える流れを比較するデモ。
 public sealed class Simple2DPlatformerRuntimeAtlasDemo : MonoBehaviour
 {
-    // 現在どちらの描画セットを表示しているか。
+    // 現在どの描画セットを表示しているか。
     private enum ViewMode
     {
         OriginalScene,
-        RuntimeSpriteAtlas,
+        PreparedPartialAtlas,
+        ExpandedRuntimeAtlas,
     }
 
     [Header("ランタイムアトラス生成")]
@@ -24,38 +25,63 @@ public sealed class Simple2DPlatformerRuntimeAtlasDemo : MonoBehaviour
     [SerializeField] private int atlasPadding = 4;
     [Tooltip("Texture2D.PackTextures に渡す初期アトラステクスチャの最大サイズ。必要なら自動で拡張する。")]
     [SerializeField] private int atlasMaxSize = 2048;
-    [Tooltip("SpriteAtlasManager に登録するランタイム SpriteAtlas 名のベース文字列。")]
+    [Tooltip("『追加後の統合Atlas』を SpriteAtlasManager に登録する際のベース文字列。")]
     [SerializeField] private string atlasName = "Simple2DPlatformerRuntimeAtlas";
+    [Tooltip("『元から用意されていたAtlas』相当の部分Atlasを登録する際のベース文字列。")]
+    [SerializeField] private string preparedAtlasName = "Simple2DPlatformerPreparedAtlas";
     [Tooltip("アトラス生成結果の詳細を Console に出力するか。")]
     [SerializeField] private bool verboseLog = true;
+
+    [Header("既存Atlas想定の対象抽出")]
+    [Tooltip("空でなければ、この接頭辞で始まる SpriteRenderer 名を『既存Atlas適用済み対象』として扱う。")]
+    [SerializeField] private string preparedRendererNamePrefix = "Showcase ";
+    [Tooltip("空でなければ、この GameObject 名の配下を『後からAtlasへ追加する対象』として扱う。")]
+    [SerializeField] private string runtimeAppendRootName = "Gem Showcase";
 
     // ランタイムで生成し、このコンポーネント側で破棄責任を持つオブジェクト群。
     private readonly List<Texture2D> ownedTextures = new List<Texture2D>();
     private readonly List<Sprite> ownedSprites = new List<Sprite>();
 
-    // 元シーンの renderer 群と、ランタイムアトラス描画用に複製した renderer 群。
+    // 元シーンの renderer 群と、比較用に生成する clone 群。
     private readonly List<SpriteRenderer> originalRenderers = new List<SpriteRenderer>();
-    private readonly List<SpriteRenderer> atlasRenderers = new List<SpriteRenderer>();
+    private readonly List<SpriteRenderer> preparedTargetOriginalRenderers = new List<SpriteRenderer>();
+    private readonly List<SpriteRenderer> appendTargetOriginalRenderers = new List<SpriteRenderer>();
+    private readonly List<SpriteRenderer> mergedTargetOriginalRenderers = new List<SpriteRenderer>();
+    private readonly List<SpriteRenderer> preparedAtlasRenderers = new List<SpriteRenderer>();
+    private readonly List<SpriteRenderer> expandedAtlasRenderers = new List<SpriteRenderer>();
 
     // UI とランタイムアトラスの状態管理。
-    private GameObject atlasRoot;
+    private GameObject preparedAtlasRoot;
+    private GameObject expandedAtlasRoot;
     private Canvas demoCanvas;
     private Text headerText;
     private Text metricsText;
     private RawImage atlasPreviewImage;
     private Text atlasPreviewText;
-    private Button generateAtlasButton;
-    private Text generateAtlasButtonText;
+    private Button generatePreparedAtlasButton;
+    private Text generatePreparedAtlasButtonText;
+    private Button generateExpandedAtlasButton;
+    private Text generateExpandedAtlasButtonText;
     private AspectRatioFitter atlasPreviewFitter;
-    private Texture2D runtimeAtlasTexture;
-    private string runtimeAtlasTag = string.Empty;
+    private Texture2D preparedAtlasTexture;
+    private Texture2D expandedAtlasTexture;
+    private string preparedAtlasTag = string.Empty;
+    private string expandedAtlasTag = string.Empty;
     private string lastSetupError = string.Empty;
     private ViewMode currentMode;
     private float smoothedFrameMs;
-    private int runtimeAtlasPageCount;
+    private int preparedAtlasPageCount;
+    private int expandedAtlasPageCount;
     private int sceneSourceTextureCount;
     private int uniqueSceneSpriteCount;
-    private bool atlasGenerated;
+    private int preparedTargetUniqueSpriteCount;
+    private int preparedTargetSourceTextureCount;
+    private int appendTargetUniqueSpriteCount;
+    private int appendTargetSourceTextureCount;
+    private int mergedTargetUniqueSpriteCount;
+    private int mergedTargetSourceTextureCount;
+    private bool preparedAtlasGenerated;
+    private bool expandedAtlasGenerated;
 
     private ProfilerRecorder batchesRecorder;
     private ProfilerRecorder drawCallsRecorder;
@@ -79,8 +105,9 @@ public sealed class Simple2DPlatformerRuntimeAtlasDemo : MonoBehaviour
         {
             Debug.Log(
                 $"[Simple2DPlatformerRuntimeAtlasDemo] Demo ready. " +
-                $"renderers={originalRenderers.Count}, uniqueSprites={uniqueSceneSpriteCount}, " +
-                $"sceneTextureSheets={sceneSourceTextureCount}. Runtime atlas will be generated on demand.");
+                $"sceneRenderers={originalRenderers.Count}, uniqueSceneSprites={uniqueSceneSpriteCount}, " +
+                $"sceneTextureSheets={sceneSourceTextureCount}, preparedTargets={preparedTargetOriginalRenderers.Count}, " +
+                $"appendTargets={appendTargetOriginalRenderers.Count}.", this);
         }
     }
 
@@ -131,10 +158,23 @@ public sealed class Simple2DPlatformerRuntimeAtlasDemo : MonoBehaviour
 
     private bool CacheSceneRenderers()
     {
+        originalRenderers.Clear();
+        preparedTargetOriginalRenderers.Clear();
+        appendTargetOriginalRenderers.Clear();
+        mergedTargetOriginalRenderers.Clear();
+
         // 実際のシーン描画対象だけを集める。UI 配下とこのデモが生成したオブジェクトは除外する。
         var sceneRenderers = FindObjectsByType<SpriteRenderer>(FindObjectsInactive.Exclude);
-        var seenSpriteIds = new HashSet<string>();
-        var seenTextureIds = new HashSet<string>();
+        var sceneSpriteIds = new HashSet<string>();
+        var sceneTextureIds = new HashSet<string>();
+        var preparedSpriteIds = new HashSet<string>();
+        var preparedTextureIds = new HashSet<string>();
+        var appendSpriteIds = new HashSet<string>();
+        var appendTextureIds = new HashSet<string>();
+        var mergedSpriteIds = new HashSet<string>();
+        var mergedTextureIds = new HashSet<string>();
+        var mergedRendererIds = new HashSet<int>();
+        var gemShowcaseRoot = FindAppendTargetRoot();
 
         for (var index = 0; index < sceneRenderers.Length; index++)
         {
@@ -155,8 +195,32 @@ public sealed class Simple2DPlatformerRuntimeAtlasDemo : MonoBehaviour
             }
 
             originalRenderers.Add(sceneRenderer);
-            seenSpriteIds.Add(sceneRenderer.sprite.GetEntityId().ToString());
-            seenTextureIds.Add(sceneRenderer.sprite.texture.GetEntityId().ToString());
+            TrackSpriteUsage(sceneRenderer, sceneSpriteIds, sceneTextureIds);
+
+            var isPreparedTarget = IsPreparedTargetRenderer(sceneRenderer, gemShowcaseRoot);
+            var isAppendTarget = IsAppendTargetRenderer(sceneRenderer, gemShowcaseRoot);
+
+            if (isPreparedTarget)
+            {
+                preparedTargetOriginalRenderers.Add(sceneRenderer);
+                TrackSpriteUsage(sceneRenderer, preparedSpriteIds, preparedTextureIds);
+                if (mergedRendererIds.Add(sceneRenderer.GetInstanceID()))
+                {
+                    mergedTargetOriginalRenderers.Add(sceneRenderer);
+                    TrackSpriteUsage(sceneRenderer, mergedSpriteIds, mergedTextureIds);
+                }
+            }
+
+            if (isAppendTarget)
+            {
+                appendTargetOriginalRenderers.Add(sceneRenderer);
+                TrackSpriteUsage(sceneRenderer, appendSpriteIds, appendTextureIds);
+                if (mergedRendererIds.Add(sceneRenderer.GetInstanceID()))
+                {
+                    mergedTargetOriginalRenderers.Add(sceneRenderer);
+                    TrackSpriteUsage(sceneRenderer, mergedSpriteIds, mergedTextureIds);
+                }
+            }
         }
 
         if (originalRenderers.Count == 0)
@@ -165,17 +229,134 @@ public sealed class Simple2DPlatformerRuntimeAtlasDemo : MonoBehaviour
             return false;
         }
 
-        uniqueSceneSpriteCount = seenSpriteIds.Count;
-        sceneSourceTextureCount = seenTextureIds.Count;
+        uniqueSceneSpriteCount = sceneSpriteIds.Count;
+        sceneSourceTextureCount = sceneTextureIds.Count;
+        preparedTargetUniqueSpriteCount = preparedSpriteIds.Count;
+        preparedTargetSourceTextureCount = preparedTextureIds.Count;
+        appendTargetUniqueSpriteCount = appendSpriteIds.Count;
+        appendTargetSourceTextureCount = appendTextureIds.Count;
+        mergedTargetUniqueSpriteCount = mergedSpriteIds.Count;
+        mergedTargetSourceTextureCount = mergedTextureIds.Count;
+
+        if (preparedTargetOriginalRenderers.Count == 0)
+        {
+            Debug.LogWarning(
+                "[Simple2DPlatformerRuntimeAtlasDemo] No prepared-atlas targets were detected. " +
+                "Check preparedRendererNamePrefix or the scene naming.",
+                this);
+        }
+
+        if (appendTargetOriginalRenderers.Count == 0)
+        {
+            Debug.LogWarning(
+                "[Simple2DPlatformerRuntimeAtlasDemo] No runtime-append targets were detected. " +
+                "Check runtimeAppendRootName or the Gem Showcase object.",
+                this);
+        }
+
         return true;
     }
 
-    private bool BuildAtlasVisualization()
+    private bool BuildPreparedAtlasVisualization()
     {
-        // アトラス生成は遅延実行。生成済みなら作り直さず既存の結果を再利用する。
-        if (atlasGenerated)
+        if (preparedAtlasGenerated)
         {
             return true;
+        }
+
+        if (!CreateAtlasVisualization(
+                preparedTargetOriginalRenderers,
+                preparedAtlasRenderers,
+                preparedAtlasName,
+                "Prepared Atlas Clone Root",
+                "_PreparedAtlas",
+                "_PreparedAtlasSource",
+                out preparedAtlasRoot,
+                out preparedAtlasTexture,
+                out preparedAtlasTag,
+                out preparedAtlasPageCount))
+        {
+            return false;
+        }
+
+        preparedAtlasGenerated = true;
+
+        if (verboseLog)
+        {
+            Debug.Log(
+                $"[Simple2DPlatformerRuntimeAtlasDemo] Prepared partial atlas '{preparedAtlasTag}' created. " +
+                $"targetRenderers={preparedTargetOriginalRenderers.Count}, uniqueSprites={preparedTargetUniqueSpriteCount}, " +
+                $"sourceTextureSheets={preparedTargetSourceTextureCount}, atlasPages={preparedAtlasPageCount}.",
+                this);
+        }
+
+        return true;
+    }
+
+    private bool BuildExpandedAtlasVisualization()
+    {
+        if (expandedAtlasGenerated)
+        {
+            return true;
+        }
+
+        if (!preparedAtlasGenerated && !BuildPreparedAtlasVisualization())
+        {
+            return false;
+        }
+
+        if (!CreateAtlasVisualization(
+                mergedTargetOriginalRenderers,
+                expandedAtlasRenderers,
+                atlasName,
+                "Expanded Runtime Atlas Clone Root",
+                "_ExpandedRuntimeAtlas",
+                "_ExpandedRuntimeAtlasSource",
+                out expandedAtlasRoot,
+                out expandedAtlasTexture,
+                out expandedAtlasTag,
+                out expandedAtlasPageCount))
+        {
+            return false;
+        }
+
+        expandedAtlasGenerated = true;
+
+        if (verboseLog)
+        {
+            Debug.Log(
+                $"[Simple2DPlatformerRuntimeAtlasDemo] Expanded runtime atlas '{expandedAtlasTag}' created. " +
+                $"mergedTargets={mergedTargetOriginalRenderers.Count}, uniqueSprites={mergedTargetUniqueSpriteCount}, " +
+                $"sourceTextureSheets={mergedTargetSourceTextureCount}, atlasPages={expandedAtlasPageCount}.",
+                this);
+        }
+
+        return true;
+    }
+
+    private bool CreateAtlasVisualization(
+        List<SpriteRenderer> sourceRenderers,
+        List<SpriteRenderer> destinationRenderers,
+        string atlasTagBase,
+        string atlasRootName,
+        string cloneObjectSuffix,
+        string spriteCloneSuffix,
+        out GameObject atlasRootObject,
+        out Texture2D atlasTexture,
+        out string atlasTag,
+        out int atlasPageCount)
+    {
+        atlasRootObject = null;
+        atlasTexture = null;
+        atlasTag = string.Empty;
+        atlasPageCount = 0;
+        lastSetupError = string.Empty;
+        destinationRenderers.Clear();
+
+        if (sourceRenderers == null || sourceRenderers.Count == 0)
+        {
+            lastSetupError = "No source SpriteRenderer components were available for runtime atlas generation.";
+            return false;
         }
 
         // 元の sprite sheet 依存を避けるため、まず各 Sprite を独立 Texture / Sprite に切り出す。
@@ -183,11 +364,10 @@ public sealed class Simple2DPlatformerRuntimeAtlasDemo : MonoBehaviour
         var uniqueOriginalSprites = new List<Sprite>();
         var spriteMap = new Dictionary<Sprite, Sprite>();
         var seenSpriteIds = new HashSet<string>();
-        lastSetupError = string.Empty;
 
-        for (var index = 0; index < originalRenderers.Count; index++)
+        for (var index = 0; index < sourceRenderers.Count; index++)
         {
-            var sceneRenderer = originalRenderers[index];
+            var sceneRenderer = sourceRenderers[index];
             if (sceneRenderer == null || sceneRenderer.sprite == null)
             {
                 continue;
@@ -207,16 +387,10 @@ public sealed class Simple2DPlatformerRuntimeAtlasDemo : MonoBehaviour
 
             ownedTextures.Add(sourceTexture);
 
-            var cloneSprite = CreateStandaloneSprite(sourceTexture, sceneRenderer.sprite, "_RuntimeAtlasSource");
+            var cloneSprite = CreateStandaloneSprite(sourceTexture, sceneRenderer.sprite, spriteCloneSuffix);
             uniqueOriginalSprites.Add(cloneSprite);
             ownedSprites.Add(cloneSprite);
             spriteMap.Add(sceneRenderer.sprite, cloneSprite);
-        }
-
-        if (originalRenderers.Count == 0)
-        {
-            lastSetupError = "No SpriteRenderer components were found in the Demo scene.";
-            return false;
         }
 
         if (uniqueOriginalSprites.Count == 0)
@@ -225,9 +399,9 @@ public sealed class Simple2DPlatformerRuntimeAtlasDemo : MonoBehaviour
             return false;
         }
 
-        runtimeAtlasTag = atlasName + "_" + GetEntityId();
-        runtimeAtlasTexture = CreateRuntimeSpriteAtlas(runtimeAtlasTag, uniqueOriginalSprites.ToArray());
-        if (runtimeAtlasTexture == null)
+        atlasTag = atlasTagBase + "_" + GetEntityId();
+        atlasTexture = CreateRuntimeSpriteAtlas(atlasTag, uniqueOriginalSprites.ToArray(), out atlasPageCount);
+        if (atlasTexture == null)
         {
             if (string.IsNullOrEmpty(lastSetupError))
             {
@@ -237,13 +411,13 @@ public sealed class Simple2DPlatformerRuntimeAtlasDemo : MonoBehaviour
             return false;
         }
 
-        atlasRoot = new GameObject("Runtime Atlas Clone Root");
-        atlasRoot.transform.SetParent(transform, false);
+        atlasRootObject = new GameObject(atlasRootName);
+        atlasRootObject.transform.SetParent(transform, false);
 
         // 元シーンを直接書き換えずに比較できるよう、見た目が重なる複製 renderer 群を別 root に生成する。
-        for (var index = 0; index < originalRenderers.Count; index++)
+        for (var index = 0; index < sourceRenderers.Count; index++)
         {
-            var originalRenderer = originalRenderers[index];
+            var originalRenderer = sourceRenderers[index];
             if (originalRenderer == null || originalRenderer.sprite == null)
             {
                 continue;
@@ -254,31 +428,20 @@ public sealed class Simple2DPlatformerRuntimeAtlasDemo : MonoBehaviour
                 continue;
             }
 
-            var cloneObject = new GameObject(originalRenderer.gameObject.name + "_RuntimeAtlas", typeof(SpriteRenderer));
-            cloneObject.transform.SetParent(atlasRoot.transform, false);
+            var cloneObject = new GameObject(originalRenderer.gameObject.name + cloneObjectSuffix, typeof(SpriteRenderer));
+            cloneObject.transform.SetParent(atlasRootObject.transform, false);
             cloneObject.transform.SetPositionAndRotation(originalRenderer.transform.position, originalRenderer.transform.rotation);
             cloneObject.transform.localScale = originalRenderer.transform.lossyScale;
 
             var cloneRenderer = cloneObject.GetComponent<SpriteRenderer>();
             CopyRendererSettings(originalRenderer, cloneRenderer, cloneSprite);
-            atlasRenderers.Add(cloneRenderer);
+            destinationRenderers.Add(cloneRenderer);
         }
 
-        if (atlasRenderers.Count == 0)
+        if (destinationRenderers.Count == 0)
         {
             lastSetupError = "Runtime atlas clones could not be created.";
             return false;
-        }
-
-        atlasGenerated = true;
-
-        if (verboseLog)
-        {
-            Debug.Log(
-                $"[Simple2DPlatformerRuntimeAtlasDemo] Runtime atlas '{runtimeAtlasTag}' created. " +
-                $"renderers={originalRenderers.Count}, uniqueSprites={uniqueOriginalSprites.Count}, " +
-                $"sceneTextureSheets={sceneSourceTextureCount}, atlasPages={runtimeAtlasPageCount}.",
-                this);
         }
 
         return true;
@@ -308,7 +471,7 @@ public sealed class Simple2DPlatformerRuntimeAtlasDemo : MonoBehaviour
         headerText.rectTransform.anchorMin = new Vector2(0f, 1f);
         headerText.rectTransform.anchorMax = new Vector2(1f, 1f);
         headerText.rectTransform.pivot = new Vector2(0.5f, 1f);
-        headerText.rectTransform.offsetMin = new Vector2(24f, -108f);
+        headerText.rectTransform.offsetMin = new Vector2(24f, -132f);
         headerText.rectTransform.offsetMax = new Vector2(-404f, -20f);
 
         metricsText = CreateText("Metrics", canvas.transform, font, TextAnchor.LowerLeft, 20);
@@ -316,7 +479,7 @@ public sealed class Simple2DPlatformerRuntimeAtlasDemo : MonoBehaviour
         metricsText.rectTransform.anchorMax = new Vector2(1f, 0f);
         metricsText.rectTransform.pivot = new Vector2(0.5f, 0f);
         metricsText.rectTransform.offsetMin = new Vector2(24f, 20f);
-        metricsText.rectTransform.offsetMax = new Vector2(-24f, 190f);
+        metricsText.rectTransform.offsetMax = new Vector2(-24f, 230f);
 
         BuildPreviewPanel(canvas.transform, font);
     }
@@ -357,7 +520,7 @@ public sealed class Simple2DPlatformerRuntimeAtlasDemo : MonoBehaviour
         {
             if (keyboard.tabKey.wasPressedThisFrame || keyboard.spaceKey.wasPressedThisFrame)
             {
-                ToggleMode();
+                CycleMode();
                 return;
             }
 
@@ -369,7 +532,13 @@ public sealed class Simple2DPlatformerRuntimeAtlasDemo : MonoBehaviour
 
             if (keyboard.digit2Key.wasPressedThisFrame || keyboard.numpad2Key.wasPressedThisFrame)
             {
-                ActivateRuntimeAtlasMode();
+                ActivatePreparedAtlasMode();
+                return;
+            }
+
+            if (keyboard.digit3Key.wasPressedThisFrame || keyboard.numpad3Key.wasPressedThisFrame)
+            {
+                ActivateExpandedAtlasMode();
                 return;
             }
         }
@@ -378,7 +547,7 @@ public sealed class Simple2DPlatformerRuntimeAtlasDemo : MonoBehaviour
 #if ENABLE_LEGACY_INPUT_MANAGER
         if (Input.GetKeyDown(KeyCode.Tab) || Input.GetKeyDown(KeyCode.Space))
         {
-            ToggleMode();
+            CycleMode();
         }
         else if (Input.GetKeyDown(KeyCode.Alpha1))
         {
@@ -386,53 +555,88 @@ public sealed class Simple2DPlatformerRuntimeAtlasDemo : MonoBehaviour
         }
         else if (Input.GetKeyDown(KeyCode.Alpha2))
         {
-            ActivateRuntimeAtlasMode();
+            ActivatePreparedAtlasMode();
+        }
+        else if (Input.GetKeyDown(KeyCode.Alpha3))
+        {
+            ActivateExpandedAtlasMode();
         }
 #endif
     }
 
-    private void ToggleMode()
+    private void CycleMode()
     {
-        if (currentMode == ViewMode.OriginalScene)
+        switch (currentMode)
         {
-            ActivateRuntimeAtlasMode();
-            return;
+            case ViewMode.OriginalScene:
+                ActivatePreparedAtlasMode();
+                break;
+            case ViewMode.PreparedPartialAtlas:
+                ActivateExpandedAtlasMode();
+                break;
+            default:
+                SetMode(ViewMode.OriginalScene);
+                break;
         }
-
-        SetMode(ViewMode.OriginalScene);
     }
 
-    private void ActivateRuntimeAtlasMode()
+    private void ActivatePreparedAtlasMode()
     {
-        if (!atlasGenerated && !BuildAtlasVisualization())
+        if (!preparedAtlasGenerated && !BuildPreparedAtlasVisualization())
         {
             Debug.LogError("[Simple2DPlatformerRuntimeAtlasDemo] " + lastSetupError, this);
             RefreshTexts();
             return;
         }
 
-        SetMode(ViewMode.RuntimeSpriteAtlas);
+        SetMode(ViewMode.PreparedPartialAtlas);
+        RefreshTexts();
+    }
+
+    private void ActivateExpandedAtlasMode()
+    {
+        if (!expandedAtlasGenerated && !BuildExpandedAtlasVisualization())
+        {
+            Debug.LogError("[Simple2DPlatformerRuntimeAtlasDemo] " + lastSetupError, this);
+            RefreshTexts();
+            return;
+        }
+
+        SetMode(ViewMode.ExpandedRuntimeAtlas);
         RefreshTexts();
     }
 
     private void SetMode(ViewMode mode)
     {
         currentMode = mode;
-        var showOriginal = mode == ViewMode.OriginalScene;
 
-        // 両者は同じ位置に重なるよう複製しているため、表示切り替えは enable / active の切り替えだけでよい。
-        for (var index = 0; index < originalRenderers.Count; index++)
+        SetOriginalRenderersEnabled(true);
+
+        if (preparedAtlasRoot != null)
         {
-            var renderer = originalRenderers[index];
-            if (renderer != null)
-            {
-                renderer.enabled = showOriginal;
-            }
+            preparedAtlasRoot.SetActive(false);
         }
 
-        if (atlasRoot != null)
+        if (expandedAtlasRoot != null)
         {
-            atlasRoot.SetActive(!showOriginal);
+            expandedAtlasRoot.SetActive(false);
+        }
+
+        if (mode == ViewMode.PreparedPartialAtlas)
+        {
+            SetRendererEnabled(preparedTargetOriginalRenderers, false);
+            if (preparedAtlasRoot != null)
+            {
+                preparedAtlasRoot.SetActive(true);
+            }
+        }
+        else if (mode == ViewMode.ExpandedRuntimeAtlas)
+        {
+            SetRendererEnabled(mergedTargetOriginalRenderers, false);
+            if (expandedAtlasRoot != null)
+            {
+                expandedAtlasRoot.SetActive(true);
+            }
         }
     }
 
@@ -441,78 +645,141 @@ public sealed class Simple2DPlatformerRuntimeAtlasDemo : MonoBehaviour
         EnsureProfilers();
 
         headerText.text =
-            "Simple 2D Platformer BE2 Runtime SpriteAtlas\n" +
-            "1: original Demo scene  2: runtime SpriteAtlas clone  Tab/Space: toggle\n" +
-            $"Scene renderers: {originalRenderers.Count}  Unique scene sprites: {uniqueSceneSpriteCount}  Atlas pages: {runtimeAtlasPageCount}";
+            "Simple 2D Platformer BE2 Runtime SpriteAtlas Append Demo\n" +
+            "1: original  2: prepared partial atlas  3: expanded runtime atlas  Tab/Space: cycle\n" +
+            $"Scene renderers: {originalRenderers.Count}  Prepared targets: {preparedTargetOriginalRenderers.Count}  Append targets: {appendTargetOriginalRenderers.Count}\n" +
+            $"Scene unique sprites: {uniqueSceneSpriteCount}  Merged atlas scope: {mergedTargetUniqueSpriteCount} sprites / {mergedTargetSourceTextureCount} sheets";
 
-        var atlasTextureLabel = runtimeAtlasTexture != null
-            ? $"{runtimeAtlasTexture.width}x{runtimeAtlasTexture.height}"
+        var previewTexture = GetPreviewTexture();
+        var previewTextureLabel = previewTexture != null
+            ? $"{previewTexture.width}x{previewTexture.height}"
             : "not generated";
 
         if (atlasPreviewImage != null)
         {
-            atlasPreviewImage.texture = atlasGenerated ? runtimeAtlasTexture : null;
-            atlasPreviewImage.color = atlasGenerated ? Color.white : new Color(1f, 1f, 1f, 0f);
+            atlasPreviewImage.texture = previewTexture;
+            atlasPreviewImage.color = previewTexture != null ? Color.white : new Color(1f, 1f, 1f, 0f);
         }
 
         if (atlasPreviewFitter != null)
         {
-            atlasPreviewFitter.aspectRatio = runtimeAtlasTexture != null && runtimeAtlasTexture.height > 0
-                ? (float)runtimeAtlasTexture.width / runtimeAtlasTexture.height
+            atlasPreviewFitter.aspectRatio = previewTexture != null && previewTexture.height > 0
+                ? (float)previewTexture.width / previewTexture.height
                 : 1f;
         }
 
         if (atlasPreviewText != null)
         {
-            atlasPreviewText.text = atlasGenerated
-                ? "Generated Atlas Preview\n" +
-                  $"{atlasTextureLabel}  runtime-only texture\n" +
-                  (currentMode == ViewMode.RuntimeSpriteAtlas
-                      ? "Active draw mode: atlas clone"
-                      : "Preview only. Press 2 to render with atlas.")
-                : "Generated Atlas Preview\n" +
-                  "not generated yet\n" +
-                  "Press the button or key 2 to generate.";
+            atlasPreviewText.text = BuildPreviewText(previewTextureLabel);
         }
 
-        if (generateAtlasButton != null)
+        if (generatePreparedAtlasButton != null)
         {
-            generateAtlasButton.interactable = !atlasGenerated;
+            generatePreparedAtlasButton.interactable = !preparedAtlasGenerated;
         }
 
-        if (generateAtlasButtonText != null)
+        if (generatePreparedAtlasButtonText != null)
         {
-            generateAtlasButtonText.text = atlasGenerated ? "Atlas Generated" : "Generate Runtime Atlas";
+            generatePreparedAtlasButtonText.text = preparedAtlasGenerated ? "Prepared Atlas Ready" : "Generate Prepared Atlas";
+        }
+
+        if (generateExpandedAtlasButton != null)
+        {
+            generateExpandedAtlasButton.interactable = !expandedAtlasGenerated;
+        }
+
+        if (generateExpandedAtlasButtonText != null)
+        {
+            generateExpandedAtlasButtonText.text = expandedAtlasGenerated ? "Expanded Atlas Ready" : "Generate Expanded Atlas";
         }
 
         if (currentMode == ViewMode.OriginalScene)
         {
             metricsText.text =
                 "Mode: Original Demo scene\n" +
-                $"Scene source texture sheets: {sceneSourceTextureCount}\n" +
-                $"Runtime atlas status: {(atlasGenerated ? "ready" : "not generated")}\n" +
-                "Render path: SpriteRenderers sample imported sprite sheet textures directly\n" +
+                $"Prepared-atlas targets: {preparedTargetOriginalRenderers.Count} renderers / {preparedTargetUniqueSpriteCount} sprites / {preparedTargetSourceTextureCount} sheets\n" +
+                $"Runtime-append targets: {appendTargetOriginalRenderers.Count} renderers / {appendTargetUniqueSpriteCount} sprites / {appendTargetSourceTextureCount} sheets\n" +
+                $"Merged-atlas scope: {mergedTargetOriginalRenderers.Count} renderers / {mergedTargetUniqueSpriteCount} sprites / {mergedTargetSourceTextureCount} sheets\n" +
+                $"Prepared atlas status: {(preparedAtlasGenerated ? "ready" : "not generated")}\n" +
+                $"Expanded atlas status: {(expandedAtlasGenerated ? "ready" : "not generated")}\n" +
+                "Render path: all SpriteRenderers sample original textures directly\n" +
                 "Expected batching: split by texture sheet/material\n" +
                 $"Frame time (smoothed): {smoothedFrameMs:F2} ms\n" +
                 $"{FormatRecorder("Batches", batchesRecorder, "batches")}\n" +
                 $"{FormatRecorder("Draw Calls", drawCallsRecorder, "drawCalls")}\n" +
                 $"{FormatRecorder("SetPass", setPassRecorder, "setPassCalls")}\n" +
-                $"Runtime atlas tag: {runtimeAtlasTag}";
+                $"Prepared atlas tag: {preparedAtlasTag}\n" +
+                $"Expanded atlas tag: {expandedAtlasTag}";
+            return;
+        }
+
+        if (currentMode == ViewMode.PreparedPartialAtlas)
+        {
+            metricsText.text =
+                "Mode: Prepared partial atlas\n" +
+                $"Prepared atlas renderers: {preparedAtlasRenderers.Count}\n" +
+                $"Prepared atlas sprites: {preparedTargetUniqueSpriteCount}  Source texture sheets collapsed: {preparedTargetSourceTextureCount}\n" +
+                $"Prepared atlas pages: {preparedAtlasPageCount}  Atlas texture size: {GetTextureLabel(preparedAtlasTexture)}\n" +
+                $"Original renderers kept direct: {originalRenderers.Count - preparedTargetOriginalRenderers.Count}\n" +
+                "Render path: only the preselected Showcase group is remapped to one prepared atlas page\n" +
+                "Use this as the 'already atlased' baseline before appending more images at runtime\n" +
+                $"Frame time (smoothed): {smoothedFrameMs:F2} ms\n" +
+                $"{FormatRecorder("Batches", batchesRecorder, "batches")}\n" +
+                $"{FormatRecorder("Draw Calls", drawCallsRecorder, "drawCalls")}\n" +
+                $"{FormatRecorder("SetPass", setPassRecorder, "setPassCalls")}\n" +
+                $"Prepared atlas tag: {preparedAtlasTag}";
             return;
         }
 
         metricsText.text =
-            "Mode: Runtime SpriteAtlas clone\n" +
-            $"Atlas clone renderers: {atlasRenderers.Count}\n" +
-            $"Scene source texture sheets kept for sprite registration: {sceneSourceTextureCount}\n" +
-            $"Runtime atlas pages: {runtimeAtlasPageCount}  Atlas texture size: {atlasTextureLabel}\n" +
-            "Render path: cloned sprites stay separate objects, but draw-time sampling is remapped to one atlas page\n" +
-            "Note: sprite.texture is not a reliable proof of runtime atlas usage in this mode\n" +
+            "Mode: Expanded runtime atlas\n" +
+            $"Expanded atlas renderers: {expandedAtlasRenderers.Count}\n" +
+            $"Merged target scope: {mergedTargetOriginalRenderers.Count} renderers / {mergedTargetUniqueSpriteCount} sprites / {mergedTargetSourceTextureCount} sheets\n" +
+            $"Prepared scope kept inside merge: {preparedTargetOriginalRenderers.Count} renderers  Appended now: {appendTargetOriginalRenderers.Count} renderers\n" +
+            $"Expanded atlas pages: {expandedAtlasPageCount}  Atlas texture size: {GetTextureLabel(expandedAtlasTexture)}\n" +
+            "Render path: prepared targets + appended Gem Showcase targets are remapped to one new runtime atlas page\n" +
+            "Note: the demo verifies 'append' by rebuilding a merged runtime atlas, not by mutating the prepared atlas asset in place\n" +
             $"Frame time (smoothed): {smoothedFrameMs:F2} ms\n" +
             $"{FormatRecorder("Batches", batchesRecorder, "batches")}\n" +
             $"{FormatRecorder("Draw Calls", drawCallsRecorder, "drawCalls")}\n" +
             $"{FormatRecorder("SetPass", setPassRecorder, "setPassCalls")}\n" +
-            $"Runtime atlas tag: {runtimeAtlasTag}";
+            $"Expanded atlas tag: {expandedAtlasTag}";
+    }
+
+    private string BuildPreviewText(string previewTextureLabel)
+    {
+        if (currentMode == ViewMode.ExpandedRuntimeAtlas && expandedAtlasGenerated)
+        {
+            return "Expanded Runtime Atlas Preview\n" +
+                   $"{previewTextureLabel}  merged prepared+append targets\n" +
+                   "Active draw mode: expanded runtime atlas";
+        }
+
+        if (currentMode == ViewMode.PreparedPartialAtlas && preparedAtlasGenerated)
+        {
+            return "Prepared Partial Atlas Preview\n" +
+                   $"{previewTextureLabel}  existing-atlas assumption\n" +
+                   "Active draw mode: partial prepared atlas";
+        }
+
+        if (expandedAtlasGenerated)
+        {
+            return "Expanded Runtime Atlas Preview\n" +
+                   $"{GetTextureLabel(expandedAtlasTexture)}  merged prepared+append targets\n" +
+                   "Press 3 to render with the expanded atlas.";
+        }
+
+        if (preparedAtlasGenerated)
+        {
+            return "Prepared Partial Atlas Preview\n" +
+                   $"{GetTextureLabel(preparedAtlasTexture)}  existing-atlas assumption\n" +
+                   "Press 2 to render with the prepared partial atlas.";
+        }
+
+        return "Atlas Preview\n" +
+               "Prepared atlas: not generated\n" +
+               "Expanded atlas: not generated\n" +
+               "Use the buttons or keys 2 / 3 to generate.";
     }
 
     private void SetupProfilers()
@@ -667,8 +934,7 @@ public sealed class Simple2DPlatformerRuntimeAtlasDemo : MonoBehaviour
 
     private void BuildPreviewPanel(Transform parent, Font font)
     {
-        // 実際の描画モードを切り替える前でも、生成されたアトラステクスチャ自体を確認できるように
-        // シーン表示とは別の preview パネルを用意する。
+        // Atlas の段階ごとの差をその場で確認できるよう、生成ボタンと preview パネルをまとめる。
         var panel = new GameObject("AtlasPreviewPanel", typeof(RectTransform), typeof(Image));
         panel.transform.SetParent(parent, false);
 
@@ -677,38 +943,39 @@ public sealed class Simple2DPlatformerRuntimeAtlasDemo : MonoBehaviour
         panelRect.anchorMax = new Vector2(1f, 1f);
         panelRect.pivot = new Vector2(1f, 1f);
         panelRect.anchoredPosition = new Vector2(-24f, -24f);
-        panelRect.sizeDelta = new Vector2(360f, 360f);
+        panelRect.sizeDelta = new Vector2(360f, 420f);
 
         var panelImage = panel.GetComponent<Image>();
         panelImage.color = new Color(0.04f, 0.05f, 0.08f, 0.86f);
 
-        var buttonObject = new GameObject("GenerateAtlasButton", typeof(RectTransform), typeof(Image), typeof(Button));
-        buttonObject.transform.SetParent(panel.transform, false);
+        CreateActionButton(
+            "GeneratePreparedAtlasButton",
+            panel.transform,
+            font,
+            new Vector2(16f, -52f),
+            new Vector2(-16f, -16f),
+            "Generate Prepared Atlas",
+            ActivatePreparedAtlasMode,
+            out generatePreparedAtlasButton,
+            out generatePreparedAtlasButtonText);
 
-        var buttonRect = buttonObject.GetComponent<RectTransform>();
-        buttonRect.anchorMin = new Vector2(0f, 1f);
-        buttonRect.anchorMax = new Vector2(1f, 1f);
-        buttonRect.pivot = new Vector2(0.5f, 1f);
-        buttonRect.offsetMin = new Vector2(16f, -52f);
-        buttonRect.offsetMax = new Vector2(-16f, -16f);
-
-        var buttonImage = buttonObject.GetComponent<Image>();
-        buttonImage.color = new Color(0.19f, 0.44f, 0.78f, 0.96f);
-
-        generateAtlasButton = buttonObject.GetComponent<Button>();
-        generateAtlasButton.targetGraphic = buttonImage;
-        generateAtlasButton.onClick.AddListener(ActivateRuntimeAtlasMode);
-
-        generateAtlasButtonText = CreateText("GenerateAtlasButtonText", buttonObject.transform, font, TextAnchor.MiddleCenter, 18);
-        Stretch(generateAtlasButtonText.rectTransform);
-        generateAtlasButtonText.text = "Generate Runtime Atlas";
+        CreateActionButton(
+            "GenerateExpandedAtlasButton",
+            panel.transform,
+            font,
+            new Vector2(16f, -96f),
+            new Vector2(-16f, -60f),
+            "Generate Expanded Atlas",
+            ActivateExpandedAtlasMode,
+            out generateExpandedAtlasButton,
+            out generateExpandedAtlasButtonText);
 
         atlasPreviewText = CreateText("AtlasPreviewText", panel.transform, font, TextAnchor.UpperLeft, 18);
         atlasPreviewText.rectTransform.anchorMin = new Vector2(0f, 1f);
         atlasPreviewText.rectTransform.anchorMax = new Vector2(1f, 1f);
         atlasPreviewText.rectTransform.pivot = new Vector2(0.5f, 1f);
-        atlasPreviewText.rectTransform.offsetMin = new Vector2(16f, -128f);
-        atlasPreviewText.rectTransform.offsetMax = new Vector2(-16f, -60f);
+        atlasPreviewText.rectTransform.offsetMin = new Vector2(16f, -184f);
+        atlasPreviewText.rectTransform.offsetMax = new Vector2(-16f, -112f);
 
         var frame = new GameObject("AtlasPreviewFrame", typeof(RectTransform), typeof(Image));
         frame.transform.SetParent(panel.transform, false);
@@ -717,7 +984,7 @@ public sealed class Simple2DPlatformerRuntimeAtlasDemo : MonoBehaviour
         frameRect.anchorMin = new Vector2(0f, 0f);
         frameRect.anchorMax = new Vector2(1f, 1f);
         frameRect.offsetMin = new Vector2(16f, 16f);
-        frameRect.offsetMax = new Vector2(-16f, -136f);
+        frameRect.offsetMax = new Vector2(-16f, -196f);
 
         var frameImage = frame.GetComponent<Image>();
         frameImage.color = new Color(1f, 1f, 1f, 0.08f);
@@ -729,18 +996,51 @@ public sealed class Simple2DPlatformerRuntimeAtlasDemo : MonoBehaviour
         Stretch(previewRect);
 
         atlasPreviewImage = preview.GetComponent<RawImage>();
-        atlasPreviewImage.texture = runtimeAtlasTexture;
+        atlasPreviewImage.texture = null;
         atlasPreviewImage.color = new Color(1f, 1f, 1f, 0f);
 
         atlasPreviewFitter = preview.GetComponent<AspectRatioFitter>();
         atlasPreviewFitter.aspectMode = AspectRatioFitter.AspectMode.FitInParent;
-        atlasPreviewFitter.aspectRatio = runtimeAtlasTexture != null && runtimeAtlasTexture.height > 0
-            ? (float)runtimeAtlasTexture.width / runtimeAtlasTexture.height
-            : 1f;
+        atlasPreviewFitter.aspectRatio = 1f;
     }
 
-    private Texture2D CreateRuntimeSpriteAtlas(string atlasTag, Sprite[] sprites)
+    private static void CreateActionButton(
+        string objectName,
+        Transform parent,
+        Font font,
+        Vector2 offsetMin,
+        Vector2 offsetMax,
+        string initialLabel,
+        UnityEngine.Events.UnityAction onClick,
+        out Button button,
+        out Text buttonText)
     {
+        var buttonObject = new GameObject(objectName, typeof(RectTransform), typeof(Image), typeof(Button));
+        buttonObject.transform.SetParent(parent, false);
+
+        var buttonRect = buttonObject.GetComponent<RectTransform>();
+        buttonRect.anchorMin = new Vector2(0f, 1f);
+        buttonRect.anchorMax = new Vector2(1f, 1f);
+        buttonRect.pivot = new Vector2(0.5f, 1f);
+        buttonRect.offsetMin = offsetMin;
+        buttonRect.offsetMax = offsetMax;
+
+        var buttonImage = buttonObject.GetComponent<Image>();
+        buttonImage.color = new Color(0.19f, 0.44f, 0.78f, 0.96f);
+
+        button = buttonObject.GetComponent<Button>();
+        button.targetGraphic = buttonImage;
+        button.onClick.AddListener(onClick);
+
+        buttonText = CreateText(objectName + "Text", buttonObject.transform, font, TextAnchor.MiddleCenter, 18);
+        Stretch(buttonText.rectTransform);
+        buttonText.text = initialLabel;
+    }
+
+    private Texture2D CreateRuntimeSpriteAtlas(string atlasTag, Sprite[] sprites, out int atlasPageCount)
+    {
+        atlasPageCount = 0;
+
         try
         {
             // PackTextures で物理的な atlas texture を作り、
@@ -786,7 +1086,7 @@ public sealed class Simple2DPlatformerRuntimeAtlasDemo : MonoBehaviour
             config.scaleMultiplier = 1f;
 
             SpriteAtlasManager.CreateSpriteAtlas(atlasTag, config, new[] { page });
-            runtimeAtlasPageCount = 1;
+            atlasPageCount = 1;
             ownedTextures.Add(atlasTexture);
             return atlasTexture;
         }
@@ -1002,5 +1302,113 @@ public sealed class Simple2DPlatformerRuntimeAtlasDemo : MonoBehaviour
         rectTransform.anchorMax = Vector2.one;
         rectTransform.offsetMin = Vector2.zero;
         rectTransform.offsetMax = Vector2.zero;
+    }
+
+    private static void TrackSpriteUsage(SpriteRenderer renderer, HashSet<string> spriteIds, HashSet<string> textureIds)
+    {
+        if (renderer == null || renderer.sprite == null)
+        {
+            return;
+        }
+
+        spriteIds.Add(renderer.sprite.GetEntityId().ToString());
+        textureIds.Add(renderer.sprite.texture.GetEntityId().ToString());
+    }
+
+    private Transform FindAppendTargetRoot()
+    {
+        var showcase = FindFirstObjectByType<Simple2DPlatformerGemShowcase>();
+        if (showcase != null)
+        {
+            return showcase.transform;
+        }
+
+        if (string.IsNullOrEmpty(runtimeAppendRootName))
+        {
+            return null;
+        }
+
+        var sceneTransforms = FindObjectsByType<Transform>(FindObjectsInactive.Exclude);
+        for (var index = 0; index < sceneTransforms.Length; index++)
+        {
+            var sceneTransform = sceneTransforms[index];
+            if (sceneTransform != null &&
+                string.Equals(sceneTransform.name, runtimeAppendRootName, StringComparison.Ordinal))
+            {
+                return sceneTransform;
+            }
+        }
+
+        return null;
+    }
+
+    private bool IsPreparedTargetRenderer(SpriteRenderer renderer, Transform appendRoot)
+    {
+        if (renderer == null)
+        {
+            return false;
+        }
+
+        if (appendRoot != null && renderer.transform.IsChildOf(appendRoot))
+        {
+            return false;
+        }
+
+        return !string.IsNullOrEmpty(preparedRendererNamePrefix) &&
+               renderer.gameObject.name.StartsWith(preparedRendererNamePrefix, StringComparison.Ordinal);
+    }
+
+    private bool IsAppendTargetRenderer(SpriteRenderer renderer, Transform appendRoot)
+    {
+        return renderer != null &&
+               appendRoot != null &&
+               renderer.transform.IsChildOf(appendRoot);
+    }
+
+    private void SetOriginalRenderersEnabled(bool enabled)
+    {
+        SetRendererEnabled(originalRenderers, enabled);
+    }
+
+    private static void SetRendererEnabled(List<SpriteRenderer> renderers, bool enabled)
+    {
+        for (var index = 0; index < renderers.Count; index++)
+        {
+            var renderer = renderers[index];
+            if (renderer != null)
+            {
+                renderer.enabled = enabled;
+            }
+        }
+    }
+
+    private Texture2D GetPreviewTexture()
+    {
+        if (currentMode == ViewMode.ExpandedRuntimeAtlas && expandedAtlasGenerated)
+        {
+            return expandedAtlasTexture;
+        }
+
+        if (currentMode == ViewMode.PreparedPartialAtlas && preparedAtlasGenerated)
+        {
+            return preparedAtlasTexture;
+        }
+
+        if (expandedAtlasGenerated)
+        {
+            return expandedAtlasTexture;
+        }
+
+        if (preparedAtlasGenerated)
+        {
+            return preparedAtlasTexture;
+        }
+
+        return null;
+    }
+
+    private static string GetTextureLabel(Texture2D texture)
+    {
+        return texture != null ? $"{texture.width}x{texture.height}" : "not generated";
     }
 }
